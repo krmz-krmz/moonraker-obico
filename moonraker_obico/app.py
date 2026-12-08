@@ -21,6 +21,7 @@ from .version import VERSION
 from .utils import SentryWrapper, run_in_thread
 from .webcam_capture import JpegPoster
 from .webcam_stream import WebcamStreamer
+from .janus_config_builder import relay_renewal_due
 from .logger import setup_logging
 from .printer import PrinterState
 from .config import MoonrakerConfig, ServerConfig, Config
@@ -38,6 +39,7 @@ _default_int_handler = None
 _default_term_handler = None
 
 ACKREF_EXPIRE_SECS = 300
+RELAY_RENEWAL_CHECK_SECONDS = 3600
 
 FILAMENT_RUNOUT_EVENT_TITLE = 'Filament Runout Detected'
 FILAMENT_CHANGE_EVENT_TITLE = 'Filament Change Required'
@@ -156,6 +158,7 @@ class App(object):
 
         run_in_thread(self.server_conn.start)
         run_in_thread(self.webcam_streamer.start, self.model.config.webcams)
+        run_in_thread(self.relay_renewal_loop)
 
         while not (self.server_conn.ss and self.server_conn.ss.connected()):
             _logger.warning('Connections not ready. Trying again in 1s...')
@@ -214,6 +217,20 @@ class App(object):
             signal.signal(signal.SIGTERM, _default_term_handler)
             _default_term_handler = None
 
+
+    def relay_renewal_loop(self):
+        # Janus reads its relay credential only at startup, and the credential
+        # from the server expires. A day before it does, fetch the printer again
+        # and restart video with the fresh one.
+        while self.shutdown is False:
+            time.sleep(RELAY_RENEWAL_CHECK_SECONDS)
+            if not relay_renewal_due(self.model.linked_printer.get('relay'), time.time()):
+                continue
+            try:
+                self.model.linked_printer = self.server_conn.get_linked_printer()
+                self.webcam_streamer.start(self.model.config.webcams)
+            except Exception:
+                self.sentry.captureException()
 
     def event_loop(self):
         # processes app events
@@ -506,7 +523,13 @@ class App(object):
             self.post_printer_status_to_client()
 
     def post_printer_status_to_client(self):
-        self.client_conn.send_msg_to_client({'status': self.model.printer_state.to_status()})
+        # Send the page the same status the server gets. While Klipper is offline the server gets none
+        # (print status unknown) and the page shows the plugin as offline; an empty status sent here
+        # would make the page flip to "not connected at the serial port" every 2 seconds.
+        status = self.model.printer_state.to_dict().get('status')
+        if status is None:
+            return
+        self.client_conn.send_msg_to_client({'status': status})
 
 
 if __name__ == '__main__':

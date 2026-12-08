@@ -17,6 +17,11 @@ from .webcam_capture import capture_jpeg
 from .redaction import format_http_request, redact_sensitive_data, redact_text, redact_url
 
 NON_CRITICAL_UPDATE_INTERVAL_SECONDS = 30
+
+# Ping the server so a connection that died silently (firewall reboot, NAT state flush) is closed
+# and re-established. Worst case the agent notices within SERVER_WS_PING_INTERVAL + SERVER_WS_PING_TIMEOUT.
+SERVER_WS_PING_INTERVAL_SECONDS = 30
+SERVER_WS_PING_TIMEOUT_SECONDS = 15
 if DEBUG:
     NON_CRITICAL_UPDATE_INTERVAL_SECONDS = 5
 
@@ -46,7 +51,8 @@ class ServerConn:
     def start(self):
 
         def on_server_ws_close(ws, close_status_code):
-            if self.ss and self.ss.ws and self.ss.ws == ws:
+            ss = self.ss
+            if ss and ss.ws and ss.ws == ws:
                 self.ss = None
 
             if close_status_code == 4321:
@@ -71,21 +77,26 @@ class ServerConn:
             try:
                 (data, as_binary) = self.message_queue_to_server.get()
 
-                if not self.ss or not self.ss.connected():
+                # on_server_ws_close() runs on the websocket thread and sets self.ss to None at any moment,
+                # including right after the assignment below. Use only the local reference from here on.
+                ss = self.ss
+                if not ss or not ss.connected():
                     header = ["authorization: bearer " + self.config.server.auth_token]
-                    self.ss = WebSocketClient(
+                    ss = self.ss = WebSocketClient(
                         self.config.server.ws_url(),
                         header=header,
                         on_ws_msg=on_message,
                         on_ws_open=on_server_ws_open,
-                        on_ws_close=on_server_ws_close,)
+                        on_ws_close=on_server_ws_close,
+                        ping_interval=SERVER_WS_PING_INTERVAL_SECONDS,
+                        ping_timeout=SERVER_WS_PING_TIMEOUT_SECONDS,)
 
                 if as_binary:
                     raw = bson.dumps(data)
                 else:
                     _logger.debug("Sending to server: \n{}".format(redact_sensitive_data(data)))
                     raw = json.dumps(data, default=str)
-                self.ss.send(raw, as_binary=as_binary)
+                ss.send(raw, as_binary=as_binary)
                 server_ws_backoff.reset()
             except WebSocketConnectionException as e:
                 _logger.warning(redact_text(e))
